@@ -155,11 +155,13 @@ details{margin-top:24px;color:var(--mute);font-size:15px}summary{min-height:40px
 <div class="sheet" id="rsheet" role="dialog" aria-modal="true" aria-labelledby="recT">
   <div class="card">
     <h2 id="recT">Recaler sur une borne</h2>
-    <p class="sub" style="margin:0">Au passage d'une borne ou d'un repère, tapez son PK exact. L'app affiche actuellement <b id="recNow" style="color:var(--amb)"></b>.</p>
+    <p class="sub" style="margin:0">Touchez le bouton pile au droit de la borne, puis tapez son PK. Au moment du clic, l'app affichait <b id="recNow" style="color:var(--amb)"></b>.</p>
     <label for="recPk">PK réel de la borne</label>
     <input id="recPk" inputmode="decimal" autocomplete="off">
     <p id="recMsg" style="color:#ffb8b1;font-size:15px;margin:8px 0 0"></p>
     <div class="row"><button class="ghost" id="recCancel">Annuler</button><button class="amb" id="recOk">Recaler</button></div>
+    <p id="recMode" style="color:var(--mute);font-size:14px;margin:8px 0 0"></p>
+    <div class="row" style="align-items:center"><button class="ghost" id="lagM" style="flex:0 0 56px" aria-label="Diminuer">−</button><span id="lagV" style="flex:1;text-align:center;font-size:15px"></span><button class="ghost" id="lagP" style="flex:0 0 56px" aria-label="Augmenter">+</button></div>
     <div class="row"><button class="ghost" id="recDel" style="display:none">Retirer le recalage</button></div>
   </div>
 </div>
@@ -249,20 +251,23 @@ function startGPS(){
 }
 const off=()=>T&&T.off||0;
 const dirSign=()=>{if(dir.length<2)return 0;const t=dir.reduce((x,y)=>x+y,0);return t>0?1:t<0?-1:0};
-// PK courant : GPS + recalage ; si le GPS décroche, on avance selon la dernière vitesse connue
+// retard du GPS de l'iPhone (secondes) : la position reçue a toujours un temps de retard sur le train
+let LAG=1.0;try{const v=parseFloat(localStorage.getItem('lagSec'));if(isFinite(v))LAG=v}catch(e){}
+const setLag=v=>{LAG=Math.max(0,Math.min(6,Math.round(v*10)/10));try{localStorage.setItem('lagSec',LAG)}catch(e){}};
+// PK courant, calculé à l'instant même : dernière position GPS + avance du train depuis (vitesse × temps) + retard compensé + recalage
 function cur(){
   if(!fix)return null;
-  const age=(Date.now()-fix.ts)/1000;let pk=fix.raw,est=false;
-  if(age>4){est=true;const sg=dirSign();if(fix.speed!=null&&fix.speed>3&&sg&&age<900)pk+=sg*fix.speed*age/3600}
-  return {pk:pk+off(),gps:pk,est,age};
+  const age=(Date.now()-fix.ts)/1000,sg=dirSign();let pk=fix.raw;
+  if(fix.speed!=null&&fix.speed>3&&sg&&age<900)pk+=sg*fix.speed*(age+LAG)/3600;
+  return {pk:pk+off(),gps:pk,est:age>4,age,sg,speed:fix.speed};
 }
 function paint(){
   const c=cur();if(!c)return;
   $('pk').textContent=(c.est?'≈':'')+fmtPk(c.pk);
   $('pk').classList.toggle('est',c.est);
-  const sg=dirSign(),parts=[];
+  const parts=[];
   if(c.est)parts.push('PK estimé · GPS perdu depuis '+Math.round(c.age)+' s');
-  else{if(dir.length>=3&&sg)parts.push(sg>0?'PK croissants':'PK décroissants');parts.push(fix.d>60?'à '+Math.round(fix.d)+' m de la voie':'sur la voie')}
+  else{if(dir.length>=3&&c.sg)parts.push(c.sg>0?'PK croissants':'PK décroissants');parts.push(fix.d>60?'à '+Math.round(fix.d)+' m de la voie':'sur la voie')}
   if(off())parts.push('recalé '+(off()>0?'+':'−')+Math.round(Math.abs(off())*1000)+' m');
   $('pkInfo').textContent=parts.join(' · ');
   $('spd').textContent=fix.speed!=null?Math.round(fix.speed):'—';
@@ -271,33 +276,44 @@ function paint(){
   $('cur').style.left=Math.max(0,Math.min(100,(c.pk-a)/(b-a)*100))+'%';
   msg(!c.est&&fix.d>300?'Vous êtes loin de la ligne ('+Math.round(fix.d)+' m) : le PK affiché n\'est pas fiable.':'');
 }
+// le PK défile en continu (5 fois par seconde), sans attendre la mesure GPS suivante
 setInterval(()=>{
   if(!fix||!$('s2').classList.contains('on'))return;
   const age=(Date.now()-fix.ts)/1000;
-  if(age>4){gpsState('Signal perdu · PK estimé','warn');paint()}
-  else gpsState('GPS actif','on');
-},1000);
+  gpsState(age>4?'Signal perdu · PK estimé':'GPS actif',age>4?'warn':'on');
+  paint();
+},200);
 
 /* ---------- recalage sur une borne ---------- */
+let recAt=null; // PK et vitesse figés à l'instant où l'on touche le bouton, au droit de la borne
+const lagTxt=()=>'Compensation du retard GPS : '+String(LAG).replace('.',',')+' s';
 $('recBtn').onclick=()=>{
   const c=cur();
   if(!c){msg('Attendez le premier signal GPS avant de recaler.');return}
+  recAt=c;
   $('recNow').textContent=fmtPk(c.pk);
   $('recPk').value=fmtPk(Math.round(c.pk*10)/10); // proposé : hectomètre le plus proche
   $('recMsg').textContent='';delete $('recOk').dataset.sure;
+  $('recMode').textContent=c.speed>=30&&c.sg?'En roulant (≥ 30 km/h), l\'écart sert à régler la compensation du retard GPS.':'À vitesse réduite, l\'écart est corrigé en mètres sur les PK suivants.';
+  $('lagV').textContent=lagTxt();
   $('recDel').style.display=off()?'block':'none';
   $('rsheet').classList.add('on');
 };
 $('recCancel').onclick=()=>$('rsheet').classList.remove('on');
 $('recOk').onclick=()=>{
-  const v=parsePk($('recPk').value),c=cur();
+  const v=parsePk($('recPk').value),c=recAt;
   if(v==null||!c){$('recMsg').textContent='Tapez le PK de la borne, par exemple 12+300.';return}
-  const n=v-c.gps;
-  if(Math.abs(n-off())>0.3&&!$('recOk').dataset.sure){$('recOk').dataset.sure=1;$('recMsg').textContent='Écart important ('+Math.round(Math.abs(n-off())*1000)+' m). Touchez encore « Recaler » pour confirmer.';return}
-  T.off=n;(T.recal=T.recal||[]).push({ts:Date.now(),pk:v,ecart:Math.round(n*1000)});save();
+  const e=v-c.pk; // écart entre la borne et le PK affiché au moment du clic
+  if(Math.abs(e)>0.3&&!$('recOk').dataset.sure){$('recOk').dataset.sure=1;$('recMsg').textContent='Écart important ('+Math.round(Math.abs(e)*1000)+' m). Touchez encore « Recaler » pour confirmer.';return}
+  let quoi;
+  if(c.speed>=30&&c.sg){const old=LAG;setLag(LAG+e*c.sg*3600/c.speed);quoi='retard '+old+' → '+LAG+' s'}
+  else{T.off=off()+e;quoi='décalage '+Math.round(T.off*1000)+' m'}
+  (T.recal=T.recal||[]).push({ts:Date.now(),pk:v,ecart:Math.round(e*1000),quoi});save();
   $('rsheet').classList.remove('on');paint();
 };
 $('recDel').onclick=()=>{T.off=0;save();$('rsheet').classList.remove('on');paint()};
+$('lagM').onclick=()=>{setLag(LAG-0.1);$('lagV').textContent=lagTxt()};
+$('lagP').onclick=()=>{setLag(LAG+0.1);$('lagV').textContent=lagTxt()};
 async function keepAwake(){try{wake=await navigator.wakeLock.request('screen')}catch(e){}}
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&T&&!T.end)keepAwake()});
 
@@ -356,7 +372,7 @@ $('endBtn').onclick=()=>{
 function rows(){
   const i=T.info,d=new Date(T.start),f=new Date(T.end||Date.now());
   const dur=Math.round(((T.end||Date.now())-T.start)/60000);
-  return [['Ligne','Benguérir – Safi'],['Date',i.date?i.date.split('-').reverse().join('/'):d.toLocaleDateString('fr-FR')],['Agent',i.agent],['N° de train',i.train],['N° wagon / cabine',i.wagon],['Voie',i.voie],['Sens',i.sens],['Heure de départ',i.hdep],['Heure de fin',hm(f)],['Durée',Math.floor(dur/60)+' h '+pad(dur%60)],['PK début → fin',T.pkStart!=null?fmtPk(T.pkStart)+' → '+fmtPk(T.pkEnd):'—'],['Nombre d\'anomalies',String(T.ano.length)],['Recalages',T.recal&&T.recal.length?T.recal.length+' (dernier : PK '+fmtPk(T.recal[T.recal.length-1].pk)+', écart '+T.recal[T.recal.length-1].ecart+' m)':''],['Remarque',i.obs0]].filter(r=>r[1]);
+  return [['Ligne','Benguérir – Safi'],['Date',i.date?i.date.split('-').reverse().join('/'):d.toLocaleDateString('fr-FR')],['Agent',i.agent],['N° de train',i.train],['N° wagon / cabine',i.wagon],['Voie',i.voie],['Sens',i.sens],['Heure de départ',i.hdep],['Heure de fin',hm(f)],['Durée',Math.floor(dur/60)+' h '+pad(dur%60)],['PK début → fin',T.pkStart!=null?fmtPk(T.pkStart)+' → '+fmtPk(T.pkEnd):'—'],['Nombre d\'anomalies',String(T.ano.length)],['Recalages',T.recal&&T.recal.length?T.recal.length+' (dernier : PK '+fmtPk(T.recal[T.recal.length-1].pk)+', écart '+T.recal[T.recal.length-1].ecart+' m'+(T.recal[T.recal.length-1].quoi?', '+T.recal[T.recal.length-1].quoi:'')+')':''],['Compensation du retard GPS',String(LAG).replace('.',',')+' s'],['Remarque',i.obs0]].filter(r=>r[1]);
 }
 function counts(){const c={};for(const a of T.ano){const k=a.type||'Autre';c[k]=(c[k]||0)+1}return Object.entries(c)}
 function sorted(){return T.ano.map((a,i)=>({...a,n:i+1}))}
